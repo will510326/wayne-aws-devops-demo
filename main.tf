@@ -160,3 +160,138 @@ resource "aws_cloudwatch_log_group" "ecs_log_group" {
   name              = "/ecs/wayne-app"
   retention_in_days = 7 # Log 只保留 7 天，省錢的好習慣
 }
+
+# ==========================================
+# Day 4 新增內容：Load Balancer (ALB)
+# ==========================================
+
+# --- 1. 建立 ALB 的防火牆 ---
+# 這是給 "櫃台" 用的，允許全世界 (0.0.0.0/0) 連接它的 80 Port
+resource "aws_security_group" "alb_sg" {
+  name        = "wayne-alb-sg"
+  description = "Allow HTTP traffic to ALB"
+  vpc_id      = data.aws_vpc.default.id
+
+  ingress {
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+# --- 2. 建立 ALB 本體 ---
+resource "aws_lb" "my_alb" {
+  name               = "wayne-app-alb"
+  internal           = false
+  load_balancer_type = "application"
+  security_groups    = [aws_security_group.alb_sg.id]
+  subnets            = data.aws_subnets.default.ids
+}
+
+# --- 3. 建立 Target Group (目標群組) ---
+# 這是 ALB 的 "轉接名單"，Fargate 會自動把自己註冊進來
+resource "aws_lb_target_group" "my_tg" {
+  name        = "wayne-app-tg"
+  port        = 8000            # 注意：這裡要對應容器的 Port (8000)
+  protocol    = "HTTP"
+  vpc_id      = data.aws_vpc.default.id
+  target_type = "ip"            # Fargate 模式必須設為 "ip"
+
+  # 健康檢查：ALB 會定期問容器 "你還活著嗎？"
+  health_check {
+    path                = "/"
+    interval            = 30
+    timeout             = 5
+    healthy_threshold   = 2
+    unhealthy_threshold = 2
+  }
+}
+
+# --- 4. 建立 Listener (監聽器) ---
+# 設定規則：收到 HTTP:80 的流量，就轉發給上面的 Target Group
+resource "aws_lb_listener" "my_listener" {
+  load_balancer_arn = aws_lb.my_alb.arn
+  port              = "80"
+  protocol          = "HTTP"
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.my_tg.arn
+  }
+}
+
+# --- Output: ALB 的網址 ---
+output "alb_dns_name" {
+  value = aws_lb.my_alb.dns_name
+}
+
+# ==========================================
+# Day 3 & 4 核心內容：ECS Service (自動管家)
+# ==========================================
+
+resource "aws_ecs_service" "my_app_service" {
+  name            = "wayne-app-service"           # 服務名稱 (GitHub Actions 就是找這個！)
+  cluster         = aws_ecs_cluster.my_cluster.id # 住在哪個社區？
+  task_definition = aws_ecs_task_definition.my_app_task.arn # 用哪份食譜？
+  desired_count   = 1                             # 要維持幾個分身？
+  launch_type     = "FARGATE"
+
+  # 網路設定
+  network_configuration {
+    subnets          = data.aws_subnets.default.ids
+    security_groups  = [aws_security_group.ecs_sg.id]
+    assign_public_ip = true
+  }
+
+  # === 連接 Load Balancer ===
+  load_balancer {
+    target_group_arn = aws_lb_target_group.my_tg.arn
+    container_name   = "wayne-app" # 對應 Task Definition 裡的容器名稱
+    container_port   = 8000
+  }
+
+  # === 依賴關係 ===
+  # 確保 ALB 監聽器建好後，才建立 Service，不然會報錯
+  depends_on = [aws_lb_listener.my_listener]
+
+  lifecycle {
+    ignore_changes = [desired_count]
+  }
+}
+
+# ==========================================
+# Day 5 新增內容：Auto Scaling (自動擴展)
+# ==========================================
+
+# --- 1. 定義擴展目標 (設定上下限) ---
+resource "aws_appautoscaling_target" "ecs_target" {
+  max_capacity       = 5
+  min_capacity       = 1
+  resource_id        = "service/${aws_ecs_cluster.my_cluster.name}/${aws_ecs_service.my_app_service.name}"
+  scalable_dimension = "ecs:service:DesiredCount"
+  service_namespace  = "ecs"
+}
+
+# --- 2. 定義擴展策略 (設定觸發條件) ---
+resource "aws_appautoscaling_policy" "ecs_policy_cpu" {
+  name               = "cpu-auto-scaling"
+  policy_type        = "TargetTrackingScaling"
+  resource_id        = aws_appautoscaling_target.ecs_target.resource_id
+  scalable_dimension = aws_appautoscaling_target.ecs_target.scalable_dimension
+  service_namespace  = aws_appautoscaling_target.ecs_target.service_namespace
+
+  target_tracking_scaling_policy_configuration {
+    predefined_metric_specification {
+      predefined_metric_type = "ECSServiceAverageCPUUtilization"
+    }
+    target_value = 50.0
+  }
+}
