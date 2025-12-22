@@ -1,0 +1,14 @@
+# Terraform 垃圾與狀態檔
+.terraform/
+*.tfstate
+*.tfstate.backup
+.terraform.lock.hcl
+
+# Python 暫存檔
+__pycache__/
+*.pyc
+.venv/
+
+# 敏感資訊 (雖然我們應該沒寫死在裡面，但以防萬一)
+*.pem
+.env
