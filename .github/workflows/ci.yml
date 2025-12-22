@@ -1,37 +1,78 @@
-name: CI Pipeline (Test)
+name: CI/CD Pipeline
 
-# 1. 觸發條件：什麼時候要叫機器人起床？
-# 當有人 Push 到 master 分支，或是對 master 發起 Pull Request 時
 on:
   push:
     branches: [ "master" ]
   pull_request:
     branches: [ "master" ]
 
-# 2. 定義工作 (Jobs)
 jobs:
+  # === 第一關：測試 (跟昨天一樣) ===
   test-app:
-    # 指定機器人運行的作業系統 (使用 GitHub 提供的免費 Ubuntu)
     runs-on: ubuntu-latest
-
     steps:
-      # (1) 檢出程式碼 (把你的 Repo 下載到機器人肚子裡)
       - name: Checkout code
         uses: actions/checkout@v3
 
-      # (2) 設定 Python 環境
       - name: Set up Python 3.9
         uses: actions/setup-python@v4
         with:
           python-version: "3.9"
 
-      # (3) 安裝依賴套件
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      # (4) 執行測試
       - name: Run Unit Tests
         run: |
           pytest
+
+  # === 第二關：部署 (新加入的！) ===
+  deploy:
+    # 關鍵：只有當 "test-app" 成功時，才會執行這裡
+    needs: test-app
+    runs-on: ubuntu-latest
+    # 只在推送到 master 時才部署 (Pull Request 不部署)
+    if: github.event_name == 'push'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      # 1. 登入 AWS
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v1
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-northeast-1
+
+      # 2. 登入 ECR
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v1
+
+      # 3. 打包 Docker Image 並推送到 ECR
+      - name: Build, tag, and push image to Amazon ECR
+        env:
+          # 這裡使用剛剛登入 ECR 拿到的 Registry 地址
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          # 你的倉庫名稱 (請確認跟 Terraform 裡的一樣)
+          ECR_REPOSITORY: wayne-repo
+          # 使用 Git Commit 的 SHA 當作 Image Tag (這樣每次版本都不一樣)
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          # Build
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+          # Push specific tag
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          # 也更新 latest 標籤 (選擇性，方便手動看)
+          docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+
+      # 4. 更新 ECS Service (告訴管家換新版)
+      - name: Update ECS Service
+        run: |
+          # 強制 ECS 重新部署 (Force New Deployment)
+          aws ecs update-service --cluster wayne-ecs-cluster --service wayne-app-service --force-new-deployment

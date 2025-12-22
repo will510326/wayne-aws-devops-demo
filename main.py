@@ -20,7 +20,9 @@ def read_root():
         # 每次重新整理網頁，計數器 +1
         count = r.incr("hits")
         return {
-            "message": "Hello, Wayne! This is ECS Fargate!",
+            # 原本是 "Hello, Wayne! This is ECS Fargate!"
+            # 改成下面這樣 (加一個 v2 標記)
+            "message": "Hello, Wayne! This is CI/CD v2!",
             "visit_count": count,
             "redis_host": redis_host
         }
